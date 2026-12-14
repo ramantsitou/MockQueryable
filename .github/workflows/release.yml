@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to rebuild
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,31 +18,47 @@ permissions:
   artifact-metadata: write
 
 env:
-  DOTNET_VERSION: 11.0.x
-  SOLUTION: src/MockQueryable/*.sln
-  CONFIGURATION: Release
+  TAG: ${{ inputs.tag || github.ref_name }}
+  SOLUTION: src/MockQueryable/MockQueryable.sln
 
 jobs:
   release:
     runs-on: ubuntu-latest
-
+    concurrency: release-${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Build
-        uses: ./.github/actions/dotnet-build
         with:
-          dotnet-version: ${{ env.DOTNET_VERSION }}
-          solution: ${{ env.SOLUTION }}
-          configuration: ${{ env.CONFIGURATION }}
+          fetch-depth: 0
 
-      - name: Pack
+      - name: Resolve release tag
         run: |
-          mkdir -p artifacts
-          dotnet pack ${{ env.SOLUTION }} \
-            --configuration ${{ env.CONFIGURATION }} \
-            --no-build \
-            --output ./artifacts
+          version=$(python3 .github/release.py version "$TAG")
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            test "$commit" = "$GITHUB_SHA"
+          else
+            test "$GITHUB_REF" = refs/heads/master
+            git merge-base --is-ancestor "$commit" HEAD
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+          git worktree add --detach source "$commit"
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Build, test and pack the tagged source
+        working-directory: source
+        run: |
+          assembly="${VERSION%%-*}.0"
+          props=("-p:Version=$VERSION" "-p:PackageVersion=$VERSION" "-p:AssemblyVersion=$assembly" "-p:FileVersion=$assembly")
+          dotnet build "$SOLUTION" -c Release "${props[@]}"
+          dotnet test "$SOLUTION" -c Release --no-build
+          dotnet pack "$SOLUTION" -c Release --no-build "${props[@]}" -o ../artifacts
+
+      - name: Validate all five packages
+        run: python3 .github/release.py validate "$TAG" artifacts "$COMMIT"
 
       - name: Attest NuGet packages
         uses: actions/attest@v4
@@ -56,12 +78,15 @@ jobs:
           dotnet nuget push "./artifacts/*.nupkg" \
             --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json \
-            --skip-duplicate    
+            --skip-duplicate
+
+      - name: Verify published package contents on NuGet
+        run: python3 .github/release.py verify "$TAG" artifacts
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ env.TAG }}
           files: ./artifacts/*.nupkg
           generate_release_notes: true
-          # prerelease if a tag contains "-"
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.TAG, '-') }}
